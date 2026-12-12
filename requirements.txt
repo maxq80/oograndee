@@ -4,5 +4,4 @@ numpy
 scipy
 requests
 beautifulsoup4
-easyocr
 pillow
