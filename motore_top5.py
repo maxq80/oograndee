@@ -298,12 +298,10 @@ def ottieni_rosa_e_formazione_garantita(slug_lega, match_id, stat_c, stat_t, cas
     rosa_c, nomi_c = costruisci(xi_c_raw, stat_c, stat_t, True)
     rosa_t, nomi_t = costruisci(xi_t_raw, stat_t, stat_c, False)
     return rosa_c, rosa_t, nomi_c, nomi_t, mod_c, mod_t
-
 def calcola_pronostico(rc, rt, mc, mt):
     lc = ((rc["GF_C"] * 0.65 + rc["GF_U5"] * 0.35) / mc) * ((rt["GS_T"] * 0.65 + rt["GS_U5"] * 0.35) / mc) * mc
     lt = ((rt["GF_T"] * 0.65 + rt["GF_U5"] * 0.35) / mt) * ((rc["GS_C"] * 0.65 + rc["GS_U5"] * 0.35) / mt) * mt
 
-    def mat(a, b):
     def mat(a, b):
         m = np.outer([poisson.pmf(i, a) for i in range(7)], [poisson.pmf(j, b) for j in range(7)])
         return m / np.sum(m)
