@@ -1,180 +1,21 @@
-import io
-import json
 import os
 import random
-import re
-from PIL import Image
-from motore_top5 import CSS_APP, LEGHE_CONFIG, calcola_pronostico, ottieni_rosa_e_formazione_garantita, scarica_lega_e_calendario
+from motore_top5 import CSS_APP, LEGHE_CONFIG, calcola_pronostico, ottieni_rosa_e_formazione_garantita, rileva_contesto_partita, scarica_lega_e_calendario
 import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 import streamlit as st
 
-st.set_page_config(page_title="OO GRANDEE...PA$$ ALLA CA$$!!!", page_icon="🏆", layout="wide")
+st.set_page_config(page_title="OO GRANDEE", page_icon="🏆", layout="wide")
 st.markdown(CSS_APP, unsafe_allow_html=True)
 
-@st.cache_resource
-def carica_lettore_ocr():
-    try:
-        import easyocr
-        return easyocr.Reader(["it", "en"], gpu=False), ""
-    except Exception as e:
-        return None, str(e)
+tab_predictor, tab_generatori = st.tabs(["📊 Live Predictor", "🎟️ Generatori e Schedine"])
 
-def estrai_righe_da_screenshot(img_bytes):
-    righe_estratte = []
-    reader, err_msg = carica_lettore_ocr()
-    if reader is None:
-        st.warning(f"⚠️ Motore OCR non attivo ({err_msg}).")
-        return righe_estratte
-    try:
-        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        w, h = img.size
-        img = img.crop((0, int(h * 0.10), w, int(h * 0.93)))
-        w, h = img.size
-        if w < 1000:
-            img = img.resize((w * 2, h * 2), Image.Resampling.LANCZOS)
-
-        risultati = reader.readtext(np.array(img), detail=1)
-        if not risultati:
-            return righe_estratte
-
-        risultati.sort(key=lambda item: (item[0][0][1], item[0][0][0]))
-
-        righe_visive = []
-        for bbox, testo, conf in risultati:
-            testo = testo.strip()
-            if len(testo) < 2:
-                continue
-            y_c = (bbox[0][1] + bbox[2][1]) / 2.0
-            x_s = bbox[0][0]
-            inserito = False
-            for rv in righe_visive:
-                if abs(rv["y"] - y_c) <= 20:
-                    rv["elementi"].append((x_s, testo))
-                    inserito = True
-                    break
-            if not inserito:
-                righe_visive.append({"y": y_c, "elementi": [(x_s, testo)]})
-
-        linee = []
-        for rv in righe_visive:
-            rv["elementi"].sort(key=lambda el: el[0])
-            linee.append(" | ".join(el[1] for el in rv["elementi"]))
-
-        mesi_it = ("gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic")
-        squadre_buf = []
-        partita_corr, giocata_corr, quota_corr = "", "", ""
-
-        for l in linee:
-            l_low = l.lower()
-            if "vai all" in l_low or any(f"-{m}-" in l_low for m in mesi_it) or re.search(r"\b\d{2}:\d{2}\b", l):
-                squadre_buf = []
-                continue
-            if any(sw in l_low for sw in ["dettaglio prenotazione", "rigioca", "quota totale", "puntata", "vincita", "bonus", "goldbet"]):
-                continue
-
-            quota_m = re.search(r"(?:^|\|\s*|\s)([1-9]\d?[.,]\d{2})(?:\s*\||$|\s)", l)
-            if quota_m:
-                quota_corr = quota_m.group(1).replace(",", ".")
-                nome_gioc = l.replace(quota_m.group(1), "").replace("|", " ").strip(" -:|•@")
-                if nome_gioc:
-                    giocata_corr = nome_gioc
-                if len(squadre_buf) >= 2:
-                    partita_corr = f"{squadre_buf[-2]} - {squadre_buf[-1]}"
-                    squadre_buf = []
-                elif len(squadre_buf) == 1:
-                    partita_corr = squadre_buf[0]
-                    squadre_buf = []
-            elif ":" in l and any(k in l_low for k in ["marcatore", "esito", "under", "over", "gol", "tiri", "falli", "ammonito", "cartellino", "1x2", "doppia"]):
-                mercato = l.replace("|", " ").strip()
-                if quota_corr:
-                    righe_estratte.append({"Partita": partita_corr or "Evento", "Giocata / Esito": f"{giocata_corr} ({mercato})" if giocata_corr else mercato, "Quota": quota_corr})
-                    giocata_corr, quota_corr = "", ""
-            else:
-                if quota_corr:
-                    righe_estratte.append({"Partita": partita_corr or "Evento", "Giocata / Esito": giocata_corr or "Esito", "Quota": quota_corr})
-                    giocata_corr, quota_corr = "", ""
-                squadre_buf.append(l.replace("|", " ").strip())
-
-        if quota_corr:
-            righe_estratte.append({"Partita": partita_corr or "Evento", "Giocata / Esito": giocata_corr or "Esito", "Quota": quota_corr})
-    except Exception as e:
-        st.warning(f"⚠️ Errore lettura immagine: {e}")
-    return righe_estratte
-
-tab_bacheca, tab_predictor = st.tabs(["📸 Bacheca Schedine", "📊 Live Predictor & Generatori"])
-
-with tab_bacheca:
-    st.markdown("### 🏆 Bacheca Giocate & Schedine (Sincronizzata PC ↔ Telefono)")
-    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bacheca_schedine")
-    sezioni_bacheca = [
-        ("🎩 LA MANDRAKATA", "mandrakata", "up_mandrakata"),
-        ("🌙 SOGNO DI UNA NOTTE DI MEZZ'ESTATE", "sogno", "up_sogno"),
-        ("🚀 SUPERMEGACOMBO", "supermegacombo", "up_supermega"),
-        ("⚽ GOL e OVER", "gol_over", "up_golover"),
-        ("⚰️ IL CIMITERO", "cimitero", "up_cimitero"),
-        ("🎲 A SENTIMENTO", "sentimento", "up_sentimento"),
-    ]
-
-    for riga_idx in range(0, len(sezioni_bacheca), 3):
-        cols_b = st.columns(3)
-        for col_box, (titolo_sez, cartella_sez, key_up) in zip(cols_b, sezioni_bacheca[riga_idx:riga_idx + 3]):
-            path_sez = os.path.join(base_dir, cartella_sez)
-            os.makedirs(path_sez, exist_ok=True)
-            json_tab_path = os.path.join(path_sez, "dati_tabella.json")
-
-            with col_box:
-                st.markdown(f"#### {titolo_sez}")
-                files_up = st.file_uploader(f"Allega screen in {titolo_sez}:", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key=key_up)
-                dati_tab = []
-                if os.path.exists(json_tab_path):
-                    try:
-                        with open(json_tab_path, "r", encoding="utf-8") as jf:
-                            dati_tab = json.load(jf)
-                    except Exception:
-                        dati_tab = []
-
-                if files_up:
-                    nuovi = False
-                    for f in files_up:
-                        full_img = os.path.join(path_sez, f.name)
-                        if not os.path.exists(full_img):
-                            raw_b = f.getbuffer()
-                            with open(full_img, "wb") as out_f:
-                                out_f.write(raw_b)
-                            righe_ocr = estrai_righe_da_screenshot(raw_b)
-                            dati_tab.extend(righe_ocr if righe_ocr else [{"Partita": f.name, "Giocata / Esito": "Modifica qui...", "Quota": "1.00"}])
-                            nuovi = True
-                    if nuovi:
-                        with open(json_tab_path, "w", encoding="utf-8") as jf:
-                            json.dump(dati_tab, jf, ensure_ascii=False, indent=2)
-
-                df_init = pd.DataFrame(dati_tab) if dati_tab else pd.DataFrame([{"Partita": "", "Giocata / Esito": "", "Quota": ""}] * 3)
-                df_edit = st.data_editor(df_init, num_rows="dynamic", use_container_width=True, hide_index=True, height=180, key=f"ed_{cartella_sez}")
-                c_sv, c_cl = st.columns(2)
-                with c_sv:
-                    if st.button("💾 Salva", key=f"sv_{cartella_sez}", use_container_width=True):
-                        pulite = [r for r in df_edit.to_dict(orient="records") if any(str(v).strip() for v in r.values() if v is not None)]
-                        with open(json_tab_path, "w", encoding="utf-8") as jf:
-                            json.dump(pulite, jf, ensure_ascii=False, indent=2)
-                        st.toast("Tabella salvata!")
-                with c_cl:
-                    if st.button("🗑️ Svuota", key=f"cl_{cartella_sez}", use_container_width=True):
-                        for fn in os.listdir(path_sez):
-                            os.remove(os.path.join(path_sez, fn))
-                        st.rerun()
-
-                salvati_img = [fn for fn in sorted(os.listdir(path_sez)) if not fn.endswith(".json")]
-                if salvati_img:
-                    with st.expander(f"👁️ Screen ({len(salvati_img)})", expanded=False):
-                        for nome_file in salvati_img:
-                            st.image(os.path.join(path_sez, nome_file), caption=nome_file, width=240)
 with tab_predictor:
-    opzioni_lega = ["🗓️ Tutti i Campionati (Per Data)"] + list(LEGHE_CONFIG.keys())
-    c_lega, c_data, c_match, c_arb, c_btn = st.columns([1.2, 1.1, 2.3, 1.0, 0.6])
+    c_data, c_lega, c_match, c_arb, c_btn = st.columns([1.1, 1.2, 2.3, 1.0, 0.6])
 
     with c_lega:
+        opzioni_lega = ["🗓️ Tutti i Campionati"] + list(LEGHE_CONFIG.keys())
         scelta_lega = st.selectbox("🌍 Campionato:", opzioni_lega)
 
     with c_arb:
@@ -204,18 +45,21 @@ with tab_predictor:
         st.error("Nessuna partita disponibile al momento. Clicca su Aggiorna.")
         st.stop()
 
-    date_disponibili = ["Tutte le date"] + list(dict.fromkeys([p["data"] for p in partite_tutte]))
+    date_disponibili = list(dict.fromkeys([p["data"] for p in partite_tutte])) + ["Tutte le date"]
     with c_data:
-        data_scelta = st.selectbox("📆 Giorno:", date_disponibili)
+        data_scelta = st.selectbox("📆 1. Giorno:", date_disponibili)
 
     partite_filtrate = partite_tutte if data_scelta == "Tutte le date" else [p for p in partite_tutte if p["data"] == data_scelta]
+    if not partite_filtrate:
+        partite_filtrate = partite_tutte
 
     with c_match:
-        et = [f"{p['data']} • {p['ora']} [{p['lega']}]  |  {p['casa']} vs {p['trasf']} ({p['stato']})" for p in partite_filtrate]
-        idx = st.selectbox("📅 Partita in Programma:", range(len(et)), format_func=lambda i: et[i])
+        et = [f"{p['ora']} • [{p['lega']}] {p['casa']} vs {p['trasf']} ({p['stato']})" for p in partite_filtrate]
+        idx = st.selectbox("📅 2. Partita in Programma (Ora Italiana):", range(len(et)), format_func=lambda i: et[i])
 
     m_sel = partite_filtrate[idx]
-    casa, trasf, stato = m_sel["casa"], m_sel["trasf"], f"{m_sel['data']} • {m_sel['ora']} • {m_sel['stato']}"
+    casa, trasf = m_sel["casa"], m_sel["trasf"]
+    stato = f"{m_sel['data']} • {m_sel['ora']} • {m_sel['stato']}"
     lega_corrente = m_sel["lega"]
 
     mappa_nomi = {
@@ -227,13 +71,19 @@ with tab_predictor:
     nc_csv = mappa_nomi.get(casa, casa)
     nt_csv = mappa_nomi.get(trasf, trasf)
 
-    fb = {"GF_C": 1.35, "GS_C": 1.15, "GF_T": 1.10, "GS_T": 1.35, "GF_U5": 1.25, "GS_U5": 1.25, "G_1T": 0.55, "TiriTot": 12.2, "TiriP": 4.2, "Corner": 4.8, "Falli": 12.2, "Gialli": 2.1}
+    fb = {"GF_C": 1.35, "GS_C": 1.15, "GF_T": 1.10, "GS_T": 1.35, "GF_U5": 1.25, "GS_U5": 1.25, "PT_U5": 7, "G_1T": 0.55, "TiriTot": 12.2, "TiriP": 4.2, "Corner": 4.8, "Falli": 12.2, "Gialli": 2.1}
     rc, rt = stats_globali.get(nc_csv, fb), stats_globali.get(nt_csv, fb)
     mc = np.mean([v["GF_C"] for v in stats_globali.values()]) if stats_globali else 1.35
     mt = np.mean([v["GF_T"] for v in stats_globali.values()]) if stats_globali else 1.15
+
     res = calcola_pronostico(rc, rt, mc, mt)
+    ctx_match = rileva_contesto_partita(casa, trasf, rc, rt)
 
     st.markdown(f"### 🏟️ {casa.upper()} vs {trasf.upper()} — *{lega_corrente} ({stato})*")
+    if ctx_match["tags"]:
+        badges_html = "".join([f'<span class="badge-ctx">{tg}</span>' for tg in ctx_match["tags"]])
+        st.markdown(badges_html, unsafe_allow_html=True)
+
     k1, k2, k3, k4 = st.columns(4)
     k1.markdown(f'<div class="box"><div class="box-t">1X2 Finale</div><div class="box-v">1: {res["p1"]:.0f}% • X: {res["px"]:.0f}% • 2: {res["p2"]:.0f}%</div><div class="box-s">Gol Attesi: {res["lc"]:.2f} - {res["lt"]:.2f}</div></div>', unsafe_allow_html=True)
     k2.markdown(f'<div class="box"><div class="box-t">Gol / NoGol</div><div class="box-v">GG {res["gg"]:.1f}% | NG {100-res["gg"]:.1f}%</div><div class="box-s">Segno Top: {"GOL" if res["gg"]>=50 else "NO GOL"}</div></div>', unsafe_allow_html=True)
@@ -241,7 +91,7 @@ with tab_predictor:
     r = res["ris"]
     k4.markdown(f'<div class="box"><div class="box-t">Risultati Esatti</div><div class="box-v">{r[0][0]} ({r[0][1]:.1f}%)</div><div class="box-s">2°: {r[1][0]} ({r[1][1]:.1f}%) • 3°: {r[2][0]} ({r[2][1]:.1f}%)</div></div>', unsafe_allow_html=True)
 
-    rosa_c_list, rosa_t_list, def_c, def_t, mod_c, mod_t = ottieni_rosa_e_formazione_garantita(m_sel["slug"], m_sel["match_id"], rc, rt)
+    rosa_c_list, rosa_t_list, def_c, def_t, mod_c, mod_t = ottieni_rosa_e_formazione_garantita(m_sel["slug"], m_sel["match_id"], rc, rt, casa, trasf, ctx_match)
     nomi_c = [p["Titolare"] for p in rosa_c_list]
     nomi_t = [p["Titolare"] for p in rosa_t_list]
 
@@ -251,24 +101,23 @@ with tab_predictor:
         with col_f1:
             u3_c = "  |  ".join(ultime3_globali.get(nc_csv, ["Dati in aggiornamento"]))
             st.markdown(f'<div class="form-card"><b>🏠 {casa} — Ultimi 3 risultati:</b><br><span style="color:#38bdf8;font-size:0.86rem">{u3_c}</span></div>', unsafe_allow_html=True)
-            scelti_c = st.multiselect(f"✅ Formazione {casa} ({len(def_c)}):", options=nomi_c, default=def_c)
+            scelti_c = st.multiselect(f"✅ Titolari {casa} ({len(def_c)}):", options=nomi_c, default=def_c)
 
         with col_f2:
             u3_t = "  |  ".join(ultime3_globali.get(nt_csv, ["Dati in aggiornamento"]))
             st.markdown(f'<div class="form-card"><b>✈️ {trasf} — Ultimi 3 risultati:</b><br><span style="color:#f472b6;font-size:0.86rem">{u3_t}</span></div>', unsafe_allow_html=True)
-            scelti_t = st.multiselect(f"✅ Formazione {trasf} ({len(def_t)}):", options=nomi_t, default=def_t)
+            scelti_t = st.multiselect(f"✅ Titolari {trasf} ({len(def_t)}):", options=nomi_t, default=def_t)
 
         tutti_scelti_tmp = scelti_c + scelti_t
         c_boost1, c_boost2 = st.columns(2)
         with c_boost1:
-            boost_off = st.multiselect("🔥 Giocatori Chiave / Cambio Modulo / Sostituti Punta (es. Zaniolo):", options=tutti_scelti_tmp, default=[])
+            boost_off = st.multiselect("🔥 Giocatori Chiave / Cambio Modulo / Sostituti Punta:", options=tutti_scelti_tmp, default=[])
         with c_boost2:
-            boost_diff = st.multiselect("⚠️ Diffidati / Rischio Squalifica (es. Monterisi):", options=tutti_scelti_tmp, default=[])
-
-    with st.expander("🧠 Approfondimento Tattico, Calci Piazzati & Chiavi del Match", expanded=False):
-        st.write(f"• **Potenziale Offensivo:** {casa} segna in media **{rc['GF_C']:.2f}** gol in casa (forma ultime 5: **{rc['GF_U5']:.2f}**), mentre {trasf} subisce **{rt['GS_T']:.2f}** gol in trasferta.")
-        st.write(f"• **Calci Piazzati & Corner:** {casa} batte **{rc.get('Corner', 4.8):.1f}** corner a gara contro i **{rt['Falli']:.1f}** falli commessi da {trasf} (e viceversa **{rt.get('Corner', 4.8):.1f}** corner vs **{rc['Falli']:.1f}** falli).")
-        st.write(f"• **Ritmo Primo Tempo & Cartellini:** Over 1.5 1T al **{res['o15_1t']:.1f}%** • Media ammonizioni combinata di **{rc['Gialli']+rt['Gialli']:.1f}** a gara.")
+            boost_diff = st.multiselect("⚠️ Diffidati / Rischio Squalifica:", options=tutti_scelti_tmp, default=[])
+    with st.expander("🧠 Criteri Tattici, Pressione Falli & Analisi Approfondita del Match", expanded=False):
+        st.write(f"• **Squilibrio Attacco/Difesa & Ultima Spiaggia:** {casa} segna **{rc['GF_C']:.2f}** gol in casa (forma U5: **{rc['GF_U5']:.2f}**, punti U5: **{rc['PT_U5']}/15**); {trasf} segna **{rt['GF_T']:.2f}** gol fuori (forma U5: **{rt['GF_U5']:.2f}**, punti U5: **{rt['PT_U5']}/15**).")
+        st.write("• **Criteri Falli (2+):** Oltre alla media falli/90m del giocatore, il modello aumenta il rischio per difensori centrali e mediani quando affrontano un attacco nettamente superiore (assedio), nei derby/partite sentite, e contro esterni veloci/trequartisti che puntano l'uomo.")
+        st.write(f"• **Calci Piazzati & Ritmo:** {casa} batte **{rc.get('Corner', 4.8):.1f}** corner/gara vs **{rt.get('Corner', 4.8):.1f}** di {trasf} • Over 1.5 1T al **{res['o15_1t']:.1f}%** • Media cartellini: **{rc['Gialli']+rt['Gialli']:.1f}**/gara.")
 
     fdc, fdt = np.clip(rt["GS_T"] / mc, 0.75, 1.35), np.clip(rc["GS_C"] / mt, 0.75, 1.35)
     ff, fg = ((rc["Falli"] + rt["Falli"]) / 24.5) * arb, ((rc["Gialli"] + rt["Gialli"]) / 4.2) * arb
@@ -277,21 +126,19 @@ with tab_predictor:
         b_off = b_off or []
         b_diff = b_diff or []
         out = []
-        fm = 80 / 90.0
+        fm = 82 / 90.0
         for p in rosa_list:
-         if p["Titolare"] in nomi_scelti and p["Ruolo"] != "POR":
-
-                m_off = 1.35 if p["Titolare"] in b_off else 1.0
-                m_diff = 1.45 if p["Titolare"] in b_diff else 1.0
+            if p["Titolare"] in nomi_scelti and p["Ruolo"] != "POR":
+                m_off = 1.32 if p["Titolare"] in b_off else 1.0
+                m_diff = 1.40 if p["Titolare"] in b_diff else 1.0
                 out.append({
-                 "Titolare": p["Titolare"],
-                 "Squadra": sq,
-                 "Ruolo": p["Ruolo"],
-                 "MVP_Rating": p.get("MVP_Rating", 6.5),
-                 "Piazzati": p["CP"],
-
+                    "Titolare": p["Titolare"],
+                    "Squadra": sq,
+                    "Ruolo": p["Ruolo"],
+                    "Piazzati": p["CP"],
+                    "MVP_Rating": p.get("MVP_Rating", 6.5),
+                    "Falli_90": p["Falli_90"],
                     "2+Falli_Comm_%": round(min(poisson.sf(1, mu=p["Falli_90"] * fm * ff * (1.15 if p["Titolare"] in b_diff else 1.0)) * 100, 88.0), 1),
-                    "2+Falli_Sub_%": 0.0 if p.get("FalliSub_90", 0.0) == 0 else round(min(poisson.sf(1, mu=p["FalliSub_90"] * fm * ff * m_off) * 100, 86.0), 1),
                     "Rischio_Cartellino_%": round(min(poisson.sf(0, mu=p["Gialli_90"] * fm * fg * m_diff) * 100, 78.0), 1),
                     "2+TiriTotali_%": round(min(poisson.sf(1, mu=p["TiriTot_90"] * fm * fd * m_off) * 100, 86.0), 1),
                     "1+TiroPorta_%": round(min(poisson.sf(0, mu=p["TP_90"] * fm * fd * m_off) * 100, 84.0), 1),
@@ -302,49 +149,54 @@ with tab_predictor:
     ev_c = elabora_lista(rosa_c_list, scelti_c, casa, fdc, boost_off, boost_diff)
     ev_t = elabora_lista(rosa_t_list, scelti_t, trasf, fdt, boost_off, boost_diff)
     ev_all = ev_c + ev_t
+
     if not ev_all:
-        st.warning("⏳ Formazione non ancora pubblicata o partita già terminata. Seleziona un'altra gara dal menu Partita in Programma.")
+        st.warning("⏳ Formazione non ancora pubblicata o partita già terminata. Seleziona un'altra gara dal menu Partita.")
     else:
         for x in ev_all:
             bonus_forma = (rc["GF_U5"] / max(mc, 0.8)) if x["Squadra"] == casa else (rt["GF_U5"] / max(mt, 0.8))
             bonus_mvp = x.get("MVP_Rating", 6.5) / 6.8
             x["Score_Marcatore"] = x["Gol_%"] * np.clip(bonus_forma, 0.88, 1.25) * np.clip(bonus_mvp, 0.95, 1.18)
 
-        top_marcatori = sorted(ev_all, key=lambda r: r["Score_Marcatore"], reverse=True)[:2]
+        # 1. Top 2 Marcatori (mai difensori centrali)
+        cand_marc = [r for r in ev_all if r["Ruolo"] != "DIF"] or ev_all
+        top_marcatori = sorted(cand_marc, key=lambda r: r["Score_Marcatore"], reverse=True)[:2]
         usati_tiro = {m["Titolare"] for m in top_marcatori}
 
-        top_tp = sorted([r for r in ev_all if r["Titolare"] not in usati_tiro], key=lambda r: r["1+TiroPorta_%"], reverse=True)[:2]
+        # 2. Top 2 Tiri in Porta (esclusi Marcatori)
+        top_tp = sorted([r for r in ev_all if r["Titolare"] not in usati_tiro and r["Ruolo"] != "DIF"], key=lambda r: r["1+TiroPorta_%"], reverse=True)[:2]
         usati_tiro.update(t["Titolare"] for t in top_tp)
 
-        top_tt = sorted([r for r in ev_all if r["Titolare"] not in usati_tiro], key=lambda r: r["2+TiriTotali_%"], reverse=True)[:2]
+        # 3. Top 2 Tiri Totali (SOLO Centrocampisti, Ali e Trequartisti — NO Attaccanti né Difensori)
+        cand_tt_non_att = [r for r in ev_all if r["Titolare"] not in usati_tiro and r["Ruolo"] in ("CEN", "ALA", "TRQ")]
+        top_tt = sorted(cand_tt_non_att, key=lambda r: r["2+TiriTotali_%"], reverse=True)[:2]
 
+        # 4. Top 2 Quasi Ammoniti (2+ Falli Commessi)
         top_falli = sorted(ev_all, key=lambda r: r["2+Falli_Comm_%"], reverse=True)[:2]
         usati_falli = {f["Titolare"] for f in top_falli}
 
+        # 5. Top 2 Cartellini
         top_gialli = sorted([r for r in ev_all if r["Titolare"] not in usati_falli], key=lambda r: r["Rischio_Cartellino_%"], reverse=True)[:2]
 
-        top_subiti = sorted(ev_all, key=lambda r: r["2+Falli_Sub_%"], reverse=True)[:2]
-
-        with st.expander(f"🎯 Eventi Calciatori & Indice Completo (Senza Doppioni) — {casa} vs {trasf}", expanded=True):
+        with st.expander(f"🎯 Eventi Calciatori & Indice Completo — {casa} vs {trasf}", expanded=True):
             g1, g2, g3, g4, g5 = st.columns(5)
             with g1:
                 st.markdown("##### ⚽ Marcatori")
                 for idx_m, x in enumerate(top_marcatori):
                     cp_tag = f" • {x['Piazzati']}" if x["Piazzati"] else ""
                     top_badge = " 🔥" if idx_m == 0 else ""
-                    st.markdown(f'<div class="p-row"><b>{x["Titolare"]}</b>{top_badge}<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#38bdf8;font-weight:bold">Gol: {x["Gol_%"]}%</span>{cp_tag}</div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="p-row"><b>{x["Titolare"]}</b> ({x["Ruolo"]}){top_badge}<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#38bdf8;font-weight:bold">Gol: {x["Gol_%"]}%</span>{cp_tag}</div>', unsafe_allow_html=True)
             with g2:
                 st.markdown("##### 🥅 Tiri Porta")
                 for x in top_tp:
-                    cp_tag = f" • {x['Piazzati']}" if x["Piazzati"] else ""
-                    st.markdown(f'<div class="p-row p-red"><b>{x["Titolare"]}</b> ({x["Ruolo"]})<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#fb7185;font-weight:bold">1+ TP: {x["1+TiroPorta_%"]}%</span>{cp_tag}</div>', unsafe_allow_html=True)
+                    soglia_tp = "2.5+" if x["Ruolo"] == "ATT" else "1.5+"
+                    st.markdown(f'<div class="p-row p-red"><b>{x["Titolare"]}</b> ({x["Ruolo"]})<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#fb7185;font-weight:bold">TP Over {soglia_tp}: {x["1+TiroPorta_%"]}%</span></div>', unsafe_allow_html=True)
             with g3:
-                st.markdown("##### 👟 Tiri Totali")
+                st.markdown("##### 👟 Tiri Totali (No ATT)")
                 for x in top_tt:
-                    cp_tag = f" • {x['Piazzati']}" if x["Piazzati"] else ""
-                    st.markdown(f'<div class="p-row p-pur"><b>{x["Titolare"]}</b> ({x["Ruolo"]})<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#c084fc;font-weight:bold">2+ TT: {x["2+TiriTotali_%"]}%</span>{cp_tag}</div>', unsafe_allow_html=True)
+                    st.markdown(f'<div class="p-row p-pur"><b>{x["Titolare"]}</b> ({x["Ruolo"]})<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#c084fc;font-weight:bold">2+ T.Tot: {x["2+TiriTotali_%"]}%</span></div>', unsafe_allow_html=True)
             with g4:
-                st.markdown("##### 🛑 2+ Falli")
+                st.markdown("##### 🛑 Quasi Ammoniti (2+ Falli)")
                 for x in top_falli:
                     st.markdown(f'<div class="p-row p-org"><b>{x["Titolare"]}</b> ({x["Ruolo"]})<br><span style="color:#94a3b8;font-size:0.78rem">{x["Squadra"]}</span><br><span style="color:#fb923c;font-weight:bold">2+ Falli: {x["2+Falli_Comm_%"]}%</span></div>', unsafe_allow_html=True)
             with g5:
@@ -364,222 +216,356 @@ with tab_predictor:
                 df_t_view = pd.DataFrame(sorted(ev_t, key=lambda r: r["Gol_%"], reverse=True))
                 st.dataframe(df_t_view[[c for c in col_tab_ok if c in df_t_view.columns]], use_container_width=True, hide_index=True)
 
-        with st.expander(f"🚀 Generatore Automatico SUPERCOMBO (5 Esiti) — {casa} vs {trasf}", expanded=True):
-            if "sc_combo" not in st.session_state:
-                st.session_state["sc_combo"] = {}
-            if "sc_match_id" not in st.session_state or st.session_state["sc_match_id"] != m_sel["match_id"]:
-                st.session_state["sc_match_id"] = m_sel["match_id"]
-                st.session_state["sc_combo"] = {}
+with tab_generatori:
+    st.markdown("## 🎟️ Generatori Automatici & Schedine")
 
-            def pesca_candidato(lista_ord, esclusi_nomi, evita_top=False):
-                validi = [r for r in lista_ord if r["Titolare"] not in esclusi_nomi]
-                if not validi:
-                    return None
-                if evita_top and len(validi) > 1:
-                    return random.choice(validi[:min(4, len(validi))])
-                return validi[0]
+    # 3 Sezioni Upload Pulite in alto (solo immagini cliccabili, senza tabelle né OCR)
+    st.markdown("### 📸 Archivio Schedine")
+    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bacheca_schedine")
+    sezioni_upload = [
+        ("🎩 Schedine Pronte #1", "slot_1", "up_s1"),
+        ("🌙 Schedine Pronte #2", "slot_2", "up_s2"),
+        ("🚀 Schedine Pronte #3", "slot_3", "up_s3"),
+    ]
+    cols_up = st.columns(3)
+    for col_u, (tit_u, dir_u, key_u) in zip(cols_up, sezioni_upload):
+        path_u = os.path.join(base_dir, dir_u)
+        os.makedirs(path_u, exist_ok=True)
+        with col_u:
+            with st.expander(tit_u, expanded=False):
+                f_ups = st.file_uploader("Carica foto:", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key=key_u)
+                if f_ups:
+                    for fu in f_ups:
+                        with open(os.path.join(path_u, fu.name), "wb") as out_f:
+                            out_f.write(fu.getbuffer())
+                imgs_salvate = sorted(os.listdir(path_u))
+                for im_name in imgs_salvate:
+                    full_im = os.path.join(path_u, im_name)
+                    st.image(full_im, caption=im_name, width=240)
+                    if st.button("🗑️ Elimina", key=f"del_{dir_u}_{im_name}"):
+                        os.remove(full_im)
+                        st.rerun()
 
-            c_b1, c_b2 = st.columns(2)
-            genera_sc = c_b1.button("⚡ Genera SUPERCOMBO (5 Esiti)", type="primary", use_container_width=True)
-            rigenera_sc = c_b2.button("🔄 Rigenera solo i mancanti", key="btn_rig_sc", use_container_width=True)
+    st.markdown("---")
+    st.markdown(f"### 🎯 Generatori Partita Singola — **{casa} vs {trasf}**")
 
-            mappa_chiavi = [
+    if ev_all:
+        def formatta_soglia_tiri(p_obj, tipo_mercato):
+            ruolo_p = p_obj["Ruolo"]
+            sq_p = p_obj["Squadra"]
+            is_fav = (sq_p == casa and res["p1"] >= 52) or (sq_p == trasf and res["p2"] >= 52)
+            if tipo_mercato == "TP":
+                if ruolo_p == "ATT":
+                    soglia = "Over 3.5" if is_fav else "Over 2.5"
+                else:
+                    soglia = "Over 1.5"
+                return f"Tiri in Porta {soglia}"
+            else:
+                return "Tiri Totali Over 1.5 / 2.5"
+
+        # 1° GENERATORE SINGOLA PARTITA: SUPERMEGACOMBO DA 5 ESITI
+        with st.expander(f"1° 🚀 SUPERMEGACOMBO DA 5 ESITI — {casa} vs {trasf}", expanded=True):
+            if "smc5_data" not in st.session_state or st.session_state.get("smc5_id") != m_sel["match_id"]:
+                st.session_state["smc5_id"] = m_sel["match_id"]
+                st.session_state["smc5_data"] = {}
+
+            c_g1, c_r1 = st.columns(2)
+            btn_gen_smc = c_g1.button("⚡ Genera SUPERMEGACOMBO (5 Esiti)", type="primary", use_container_width=True)
+            btn_rig_smc = c_r1.button("🔄 Rigenera solo i mancanti", key="rig_smc5", use_container_width=True)
+
+            slots_smc = [
                 ("Marcatore Plus", "Gol_%", "Score_Marcatore"),
-                ("Tiri in Porta Plus", "1+TiroPorta_%", "1+TiroPorta_%"),
-                ("Tiri Totali Plus", "2+TiriTotali_%", "2+TiriTotali_%"),
-                ("Quasi Ammonito Plus #1", "Rischio_Cartellino_%", "Rischio_Cartellino_%"),
-                ("Quasi Ammonito Plus #2", "Rischio_Cartellino_%", "Rischio_Cartellino_%"),
+                ("Quasi Ammonito Plus #1", "2+Falli_Comm_%", "2+Falli_Comm_%"),
+                ("Quasi Ammonito Plus #2", "2+Falli_Comm_%", "2+Falli_Comm_%"),
+                ("Quasi Ammonito Plus #3", "2+Falli_Comm_%", "2+Falli_Comm_%"),
+                ("Tiri Plus (Porta)", "1+TiroPorta_%", "1+TiroPorta_%"),
             ]
 
-            if genera_sc or rigenera_sc:
-                attuale = st.session_state["sc_combo"] if rigenera_sc else {}
-                nuova_sc = {}
-                if rigenera_sc:
-                    for lbl_k, _, _ in mappa_chiavi:
-                        if st.session_state.get(f"chk_sc_{lbl_k}", False) and lbl_k in attuale:
-                            nuova_sc[lbl_k] = attuale[lbl_k]
+            if btn_gen_smc or btn_rig_smc:
+                old_d = st.session_state["smc5_data"] if btn_rig_smc else {}
+                new_d = {}
+                if btn_rig_smc:
+                    for sk, _, _ in slots_smc:
+                        if sk in old_d and st.session_state.get(f"lock_smc_{sk}_{old_d[sk]['Titolare']}", False):
+                            new_d[sk] = old_d[sk]
 
-                usati = {v["Titolare"] for v in nuova_sc.values() if v}
-                for lbl_k, _, sort_k in mappa_chiavi:
-                    if lbl_k not in nuova_sc:
-                        lista_ord = sorted(ev_all, key=lambda r: r[sort_k], reverse=True)
-                        if lbl_k == "Quasi Ammonito Plus #1":
-                            lista_sq = [r for r in lista_ord if r["Squadra"] == casa]
-                            c = pesca_candidato(lista_sq or lista_ord, usati, rigenera_sc)
-                        elif lbl_k == "Quasi Ammonito Plus #2":
-                            lista_sq = [r for r in lista_ord if r["Squadra"] == trasf]
-                            c = pesca_candidato(lista_sq or lista_ord, usati, rigenera_sc)
+                usati_n = {v["Titolare"] for v in new_d.values()}
+                for sk, _, sort_col in slots_smc:
+                    if sk not in new_d:
+                        if sk == "Marcatore Plus":
+                            pool_c = [r for r in sorted(ev_all, key=lambda x: x[sort_col], reverse=True) if r["Ruolo"] != "DIF" and r["Titolare"] not in usati_n]
+                        elif "Quasi Ammonito" in sk:
+                            pool_c = [r for r in sorted(ev_all, key=lambda x: x[sort_col], reverse=True) if r["Titolare"] not in usati_n]
                         else:
-                            c = pesca_candidato(lista_ord, usati, rigenera_sc)
-                        if c:
-                            nuova_sc[lbl_k] = c
-                            usati.add(c["Titolare"])
+                            pool_c = [r for r in sorted(ev_all, key=lambda x: x["1+TiroPorta_%"], reverse=True) if r["Ruolo"] != "DIF" and r["Titolare"] not in usati_n]
 
-                st.session_state["sc_combo"] = nuova_sc
+                        if pool_c:
+                            scelto = random.choice(pool_c[:min(3, len(pool_c))]) if btn_rig_smc else pool_c[0]
+                            new_d[sk] = scelto
+                            usati_n.add(scelto["Titolare"])
+                st.session_state["smc5_data"] = new_d
 
-            if st.session_state["sc_combo"]:
-                st.caption("Spunta **🔒 Tieni** accanto ai pronostici che ti piacciono e premi **🔄 Rigenera solo i mancanti**:")
-                sc_d = st.session_state["sc_combo"]
-                for lbl_k, col_p, _ in mappa_chiavi:
-                    if lbl_k in sc_d and sc_d[lbl_k]:
-                        p_obj = sc_d[lbl_k]
-                        titolo_mercato = lbl_k.upper()
-                        if lbl_k == "Tiri in Porta Plus":
-                            soglia_tp = "2+" if p_obj["Ruolo"] == "ATT" else "1+"
-                            titolo_mercato = f"{soglia_tp} TIRI IN PORTA PLUS"
-                        elif lbl_k == "Tiri Totali Plus":
-                            soglia_tt = "3+" if p_obj["Ruolo"] == "ATT" else "2+"
-                            titolo_mercato = f"{soglia_tt} TIRI TOTALI PLUS"
+            if st.session_state["smc5_data"]:
+                st.caption("Spunta **🔒 Tieni** sui pronostici che vuoi bloccare prima di premere **🔄 Rigenera solo i mancanti**:")
+                for sk, p_col, _ in slots_smc:
+                    if sk in st.session_state["smc5_data"]:
+                        po = st.session_state["smc5_data"][sk]
+                        lbl_show = formatta_soglia_tiri(po, "TP").upper() if "Tiri Plus" in sk else sk.upper()
+                        ck1, ck2 = st.columns([0.22, 0.78])
+                        with ck1:
+                            st.checkbox("🔒 Tieni", key=f"lock_smc_{sk}_{po['Titolare']}")
+                        with ck2:
+                            st.markdown(f"**{lbl_show}:** {po['Titolare']} ({po['Squadra']} - {po['Ruolo']}) — *Prob. {po[p_col]}%*")
 
-                        col_chk, col_txt = st.columns([0.22, 0.78])
-                        with col_chk:
-                            st.checkbox("🔒 Tieni", key=f"chk_sc_{lbl_k}")
-                        with col_txt:
-                            st.markdown(f"**{titolo_mercato}:** {p_obj['Titolare']} ({p_obj['Squadra']} - {p_obj['Ruolo']}) — *Prob. {p_obj[col_p]}%*")
-        with st.expander("🎟️ Costruttore & Generatore Multi-Partita (Stesso Giorno & Range Orario)", expanded=True):
-            giorno_target = m_sel["data"] if data_scelta == "Tutte le date" else data_scelta
-            partite_giorno = [p for p in partite_tutte if p["data"] == giorno_target]
-            fasce_orarie = sorted(list({p["ora"] for p in partite_giorno if p["ora"]}))
+        # 2° GENERATORE SINGOLA PARTITA: QUASI AMMONITI PLUS + TIRI TOTALI
+        with st.expander(f"2° ⚡ QUASI AMMONITI PLUS + TIRI TOTALI — {casa} vs {trasf}", expanded=True):
+            if "qat_data" not in st.session_state or st.session_state.get("qat_id") != m_sel["match_id"]:
+                st.session_state["qat_id"] = m_sel["match_id"]
+                st.session_state["qat_data"] = {}
 
-            if fasce_orarie:
-                def ora_in_minuti(o_str):
-                    try:
-                        h, m = map(int, o_str.split(":"))
-                        return h * 60 + m
-                    except Exception:
-                        return 900
+            c_g2, c_r2 = st.columns(2)
+            btn_gen_qat = c_g2.button("⚡ Genera QUASI AMMONITI + TIRI TOTALI", type="primary", use_container_width=True)
+            btn_rig_qat = c_r2.button("🔄 Rigenera solo i mancanti", key="rig_qat", use_container_width=True)
 
-                def minuti_in_ora(tot_m):
-                    return f"{tot_m // 60:02d}:{tot_m % 60:02d}"
+            slots_qat = [
+                ("Quasi Ammonito Plus #1", "2+Falli_Comm_%"),
+                ("Quasi Ammonito Plus #2", "2+Falli_Comm_%"),
+                ("Quasi Ammonito Plus #3", "2+Falli_Comm_%"),
+                ("Tiri Totali Plus (No ATT)", "2+TiriTotali_%"),
+            ]
 
-                min_m = min(ora_in_minuti(o) for o in fasce_orarie)
-                max_m = max(ora_in_minuti(o) for o in fasce_orarie)
-                start_grid = (min_m // 30) * 30
-                end_grid = max(((max_m + 29) // 30) * 30, start_grid + 30)
-                griglia_oraria = list(range(start_grid, end_grid + 1, 30))
+            if btn_gen_qat or btn_rig_qat:
+                old_q = st.session_state["qat_data"] if btn_rig_qat else {}
+                new_q = {}
+                if btn_rig_qat:
+                    for sk, _ in slots_qat:
+                        if sk in old_q and st.session_state.get(f"lock_qat_{sk}_{old_q[sk]['Titolare']}", False):
+                            new_q[sk] = old_q[sk]
 
-                def_end = min(start_grid + 90, end_grid)
-                range_m = st.select_slider(
-                    f"⏰ Seleziona Range Temporale del giorno **{giorno_target}** (scatti da 30 min):",
-                    options=griglia_oraria,
-                    value=(start_grid, def_end),
-                    format_func=minuti_in_ora,
-                )
+                # Evita di creare una copia identica alla Supermegacombo pur tenendo candidati forti
+                gia_in_smc = [v["Titolare"] for k, v in st.session_state.get("smc5_data", {}).items() if "Quasi Ammonito" in k]
+                usati_q = {v["Titolare"] for v in new_q.values()}
 
-                partite_fascia = [p for p in partite_giorno if p["ora"] and range_m[0] <= ora_in_minuti(p["ora"]) <= range_m[1]]
-                lbl_fascia = f"{minuti_in_ora(range_m[0])}-{minuti_in_ora(range_m[1])}"
-                st.caption(f"📌 Partite incluse nella fascia **{lbl_fascia}**: **{len(partite_fascia)} gare**")
+                for idx_s, (sk, sort_col) in enumerate(slots_qat):
+                    if sk not in new_q:
+                        if "Quasi Ammonito" in sk:
+                            pool_q = [r for r in sorted(ev_all, key=lambda x: x[sort_col], reverse=True) if r["Titolare"] not in usati_q]
+                            # Sul 3° slot varia rispetto alla Supermegacombo per non avere 3 nomi identici
+                            if idx_s == 2 and len(pool_q) > 1:
+                                alt_q = [r for r in pool_q if r["Titolare"] not in gia_in_smc]
+                                if alt_q:
+                                    pool_q = alt_q
+                        else:
+                            # Tiri Totali: SOLO Centrocampisti, Ali e Trequartisti (esclusi ATT e DIF)
+                            pool_q = [r for r in sorted(ev_all, key=lambda x: x["2+TiriTotali_%"], reverse=True) if r["Ruolo"] in ("CEN", "ALA", "TRQ") and r["Titolare"] not in usati_q]
 
-                pool_marcatori = []
-                migliori_per_gara = []
-                pool_eventi = []
+                        if pool_q:
+                            scelto = random.choice(pool_q[:min(3, len(pool_q))]) if btn_rig_qat else pool_q[0]
+                            new_q[sk] = scelto
+                            usati_q.add(scelto["Titolare"])
+                st.session_state["qat_data"] = new_q
 
+            if st.session_state["qat_data"]:
+                st.caption("Spunta **🔒 Tieni** sui pronostici che vuoi bloccare prima di premere **🔄 Rigenera solo i mancanti**:")
+                for sk, p_col in slots_qat:
+                    if sk in st.session_state["qat_data"]:
+                        po = st.session_state["qat_data"][sk]
+                        lbl_show = formatta_soglia_tiri(po, "TT").upper() if "Tiri Totali" in sk else sk.upper()
+                        ck1, ck2 = st.columns([0.22, 0.78])
+                        with ck1:
+                            st.checkbox("🔒 Tieni", key=f"lock_qat_{sk}_{po['Titolare']}")
+                        with ck2:
+                            st.markdown(f"**{lbl_show}:** {po['Titolare']} ({po['Squadra']} - {po['Ruolo']}) — *Prob. {po[p_col]}%*")
+    st.markdown("---")
+    st.markdown("### 🌍 Generatori Multi-Partita per Giorno & Fascia Oraria")
+
+    giorno_multi = st.selectbox("📆 Seleziona Giorno per le Multiple:", date_disponibili, index=0, key="day_multi")
+    partite_g = partite_tutte if giorno_multi == "Tutte le date" else [p for p in partite_tutte if p["data"] == giorno_multi]
+    fasce_g = sorted(list({p["ora"] for p in partite_g if p["ora"]}))
+
+    if fasce_g:
+        def ora_in_min(o_str):
+            try:
+                h, m = map(int, o_str.split(":"))
+                return h * 60 + m
+            except Exception:
+                return 900
+
+        def min_in_ora(tot_m):
+            return f"{tot_m // 60:02d}:{tot_m % 60:02d}"
+
+        min_m = min(ora_in_min(o) for o in fasce_g)
+        max_m = max(ora_in_min(o) for o in fasce_g)
+        start_g = (min_m // 30) * 30
+        end_g = max(((max_m + 29) // 30) * 30, start_g + 30)
+        griglia_o = list(range(start_g, end_g + 1, 30))
+        def_e = min(start_g + 120, end_g)
+
+        range_o = st.select_slider(
+            f"⏰ Fascia Oraria del giorno **{giorno_multi}** (Ora Italiana):",
+            options=griglia_o,
+            value=(start_g, def_e),
+            format_func=min_in_ora,
+        )
+
+        partite_fascia = [p for p in partite_g if p["ora"] and range_o[0] <= ora_in_min(p["ora"]) <= range_o[1]]
+        lbl_f = f"{min_in_ora(range_o[0])} – {min_in_ora(range_o[1])}"
+
+        # Mostra subito le partite presenti nella fascia oraria selezionata
+        with st.expander(f"📋 Partite disponibili nella fascia {lbl_f} ({len(partite_fascia)} gare)", expanded=True):
+            if not partite_fascia:
+                st.info("Nessuna partita in questa fascia oraria. Allarga lo slider qui sopra.")
+            else:
                 for pf in partite_fascia:
-                    c_f, t_f = pf["casa"], pf["trasf"]
-                    nc_f, nt_f = mappa_nomi.get(c_f, c_f), mappa_nomi.get(t_f, t_f)
-                    rc_f, rt_f = stats_globali.get(nc_f, fb), stats_globali.get(nt_f, fb)
-                    r_c_l, r_t_l, x_c_l, x_t_l, _, _ = ottieni_rosa_e_formazione_garantita(pf["slug"], pf["match_id"], rc_f, rt_f)
-                    if not x_c_l or not x_t_l:
-                        continue
+                    st.write(f"• **{pf['ora']}** [{pf['lega']}] — **{pf['casa']} vs {pf['trasf']}** *({pf['stato']})*")
 
-                    fdc_f, fdt_f = np.clip(rt_f["GS_T"] / mc, 0.75, 1.35), np.clip(rc_f["GS_C"] / mt, 0.75, 1.35)
-                    ev_match = elabora_lista(r_c_l, x_c_l, c_f, fdc_f) + elabora_lista(r_t_l, x_t_l, t_f, fdt_f)
-                    for item in ev_match:
-                        bf = (rc_f["GF_U5"] / max(mc, 0.8)) if item["Squadra"] == c_f else (rt_f["GF_U5"] / max(mt, 0.8))
-                        bonus_mvp_f = item.get("MVP_Rating", 6.5) / 6.8
-                        item["Score_M"] = item["Gol_%"] * np.clip(bf, 0.88, 1.25) * np.clip(bonus_mvp_f, 0.95, 1.18)
-                        item["Match_Label"] = f"[{pf['lega']}] {c_f} vs {t_f}"
+        # Prepara i pool statistici + contestuali per i 3 generatori multi-partita
+        pool_marc_multi = []
+        pool_gol_over = []
 
-                    top2_m = sorted(ev_match, key=lambda r: r["Score_M"], reverse=True)[:2]
-                    if top2_m:
-                        migliori_per_gara.append(top2_m[0])
-                    usati_m = {m["Titolare"] for m in top2_m}
-                    for m in top2_m:
-                        pool_marcatori.append(f"⚽ {m['Titolare']} ({m['Squadra']}) — Gol {m['Gol_%']}% | {m['Match_Label']}")
+        for pf in partite_fascia:
+            c_f, t_f = pf["casa"], pf["trasf"]
+            nc_f, nt_f = mappa_nomi.get(c_f, c_f), mappa_nomi.get(t_f, t_f)
+            rc_f, rt_f = stats_globali.get(nc_f, fb), stats_globali.get(nt_f, fb)
+            res_f = calcola_pronostico(rc_f, rt_f, mc, mt)
+            ctx_f = rileva_contesto_partita(c_f, t_f, rc_f, rt_f)
+            match_lbl = f"[{pf['lega']}] {c_f} vs {t_f} ({pf['ora']})"
 
-                    top2_tp = sorted([r for r in ev_match if r["Titolare"] not in usati_m], key=lambda r: r["1+TiroPorta_%"], reverse=True)[:2]
-                    usati_m.update(tp["Titolare"] for tp in top2_tp)
-                    for tp in top2_tp:
-                        pool_eventi.append(f"🥅 {tp['Titolare']} ({tp['Squadra']}) — 1+ Tiro Porta {tp['1+TiroPorta_%']}% | {tp['Match_Label']}")
+            # Candidati GOL / OVER 2.5
+            if res_f["gg"] >= res_f["o25"]:
+                pool_gol_over.append({"Match": match_lbl, "Esito": "GOL (GG)", "Prob": round(res_f["gg"], 1)})
+            else:
+                pool_gol_over.append({"Match": match_lbl, "Esito": "OVER 2.5", "Prob": round(res_f["o25"], 1)})
 
-                    top2_tt = sorted([r for r in ev_match if r["Titolare"] not in usati_m], key=lambda r: r["2+TiriTotali_%"], reverse=True)[:2]
-                    for tt in top2_tt:
-                        pool_eventi.append(f"👟 {tt['Titolare']} ({tt['Squadra']}) — 2+ Tiri Totali {tt['2+TiriTotali_%']}% | {tt['Match_Label']}")
+            # Candidati MARCATORI (stato forma, legni/tiri recenti, forza squadre, MVP rating)
+            r_c_l, r_t_l, x_c_l, x_t_l, _, _ = ottieni_rosa_e_formazione_garantita(pf["slug"], pf["match_id"], rc_f, rt_f, c_f, t_f, ctx_f)
+            if x_c_l and x_t_l:
+                fdc_f, fdt_f = np.clip(rt_f["GS_T"] / mc, 0.75, 1.35), np.clip(rc_f["GS_C"] / mt, 0.75, 1.35)
+                ev_m = elabora_lista(r_c_l, x_c_l, c_f, fdc_f) + elabora_lista(r_t_l, x_t_l, t_f, fdt_f)
+                cand_off = [r for r in ev_m if r["Ruolo"] != "DIF"]
+                for item in cand_off:
+                    sq_item = item["Squadra"]
+                    bf = (rc_f["GF_U5"] / max(mc, 0.8)) if sq_item == c_f else (rt_f["GF_U5"] / max(mt, 0.8))
+                    # Indice tiri/legni & pressione offensiva della squadra
+                    pressione_tiri = ((rc_f["TiriTot"] / 12.2) if sq_item == c_f else (rt_f["TiriTot"] / 12.2))
+                    bonus_mvp = item.get("MVP_Rating", 6.5) / 6.7
+                    item["Score_Multi"] = item["Gol_%"] * np.clip(bf, 0.88, 1.28) * np.clip(pressione_tiri, 0.90, 1.22) * np.clip(bonus_mvp, 0.95, 1.20)
+                    item["Match"] = match_lbl
+                if cand_off:
+                    best_p = sorted(cand_off, key=lambda r: r["Score_Multi"], reverse=True)[0]
+                    pool_marc_multi.append(best_p)
 
-                    top2_fl = sorted(ev_match, key=lambda r: r["2+Falli_Comm_%"], reverse=True)[:2]
-                    usati_fl = {fl["Titolare"] for fl in top2_fl}
-                    for fl in top2_fl:
-                        pool_eventi.append(f"🛑 {fl['Titolare']} ({fl['Squadra']}) — 2+ Falli {fl['2+Falli_Comm_%']}% | {fl['Match_Label']}")
+        # 3° GENERATORE: MARCATORI (Multi-Partita)
+        with st.expander(f"3° 🔥 MARCATORI (4 Selezioni Multi-Partita — Fascia {lbl_f})", expanded=True):
+            if "gen_marc_multi" not in st.session_state:
+                st.session_state["gen_marc_multi"] = []
 
-                    top2_gl = sorted([r for r in ev_match if r["Titolare"] not in usati_fl], key=lambda r: r["Rischio_Cartellino_%"], reverse=True)[:2]
-                    for gl in top2_gl:
-                        pool_eventi.append(f"🟨 {gl['Titolare']} ({gl['Squadra']}) — Cartellino {gl['Rischio_Cartellino_%']}% | {gl['Match_Label']}")
+            cm1, cm2 = st.columns(2)
+            btn_gm = cm1.button("🔥 Genera 4 MARCATORI", type="primary", use_container_width=True)
+            btn_rm = cm2.button("🔄 Rigenera solo i mancanti", key="rig_marc_multi", use_container_width=True)
 
-                if "multi_4m" not in st.session_state:
-                    st.session_state["multi_4m"] = []
+            if btn_gm or btn_rm:
+                tenuti = [x for x in st.session_state["gen_marc_multi"] if st.session_state.get(f"lock_mm_{x['Titolare']}", False)] if btn_rm else []
+                gare_u = {x["Match"] for x in tenuti}
+                nomi_u = {x["Titolare"] for x in tenuti}
+                cands = sorted(pool_marc_multi, key=lambda r: r["Score_Multi"], reverse=True)
+                if btn_rm:
+                    rim = [c for c in cands if c["Match"] not in gare_u and c["Titolare"] not in nomi_u]
+                    random.shuffle(rim)
+                    cands = rim
+                for c in cands:
+                    if len(tenuti) >= 4:
+                        break
+                    if c["Match"] not in gare_u and c["Titolare"] not in nomi_u:
+                        tenuti.append(c)
+                        gare_u.add(c["Match"])
+                        nomi_u.add(c["Titolare"])
+                st.session_state["gen_marc_multi"] = tenuti
 
-                cm1, cm2 = st.columns(2)
-                gen_4m = cm1.button("🔥 Genera 4 MARCATORI Multi-Partita", type="primary", use_container_width=True)
-                rig_4m = cm2.button("🔄 Rigenera solo i mancanti (4 Marcatori)", key="btn_rig_4m", use_container_width=True)
+            if st.session_state["gen_marc_multi"]:
+                st.caption("Spunta **🔒 Tieni** accanto ai marcatori graditi prima di premere **🔄 Rigenera solo i mancanti**:")
+                for m_item in st.session_state["gen_marc_multi"]:
+                    c1, c2 = st.columns([0.22, 0.78])
+                    with c1:
+                        st.checkbox("🔒 Tieni", key=f"lock_mm_{m_item['Titolare']}")
+                    with c2:
+                        st.markdown(f"⚽ **{m_item['Titolare']}** ({m_item['Squadra']} - {m_item['Ruolo']}) — Gol: **{m_item['Gol_%']}%** • *{m_item['Match']}*")
 
-                if gen_4m or rig_4m:
-                    tenuti = []
-                    if rig_4m:
-                        for i_old, m_old in enumerate(st.session_state["multi_4m"]):
-                            if st.session_state.get(f"chk_4m_{i_old}", False):
-                                tenuti.append(m_old)
+        # 4° GENERATORE: GOL/OVER (6 Esiti)
+        with st.expander(f"4° ⚽ GOL/OVER (6 Esiti Multi-Partita — Fascia {lbl_f})", expanded=True):
+            if "gen_go_multi" not in st.session_state:
+                st.session_state["gen_go_multi"] = []
 
-                    gare_usate = {m["Match_Label"] for m in tenuti}
-                    nomi_usati = {m["Titolare"] for m in tenuti}
-                    candidati_ord = sorted(migliori_per_gara, key=lambda r: r["Score_M"], reverse=True)
-                    if rig_4m:
-                        rimasti = [c for c in candidati_ord if c["Match_Label"] not in gare_usate and c["Titolare"] not in nomi_usati]
-                        random.shuffle(rimasti)
-                        candidati_ord = rimasti
+            cg1, cg2 = st.columns(2)
+            btn_ggo = cg1.button("⚡ Genera 6 GOL / OVER 2.5", type="primary", use_container_width=True)
+            btn_rgo = cg2.button("🔄 Rigenera solo i mancanti", key="rig_go_multi", use_container_width=True)
 
-                    for cand in candidati_ord:
-                        if len(tenuti) >= 4:
-                            break
-                        if cand["Match_Label"] not in gare_usate and cand["Titolare"] not in nomi_usati:
-                            tenuti.append(cand)
-                            gare_usate.add(cand["Match_Label"])
-                            nomi_usati.add(cand["Titolare"])
+            if btn_ggo or btn_rgo:
+                tenuti_go = [x for x in st.session_state["gen_go_multi"] if st.session_state.get(f"lock_go_{x['Match']}", False)] if btn_rgo else []
+                gare_go = {x["Match"] for x in tenuti_go}
+                cands_go = sorted(pool_gol_over, key=lambda r: r["Prob"], reverse=True)
+                if btn_rgo:
+                    rim_go = [c for c in cands_go if c["Match"] not in gare_go]
+                    random.shuffle(rim_go)
+                    cands_go = rim_go
+                for c in cands_go:
+                    if len(tenuti_go) >= 6:
+                        break
+                    if c["Match"] not in gare_go:
+                        tenuti_go.append(c)
+                        gare_go.add(c["Match"])
+                st.session_state["gen_go_multi"] = tenuti_go
 
-                    st.session_state["multi_4m"] = tenuti
+            if st.session_state["gen_go_multi"]:
+                st.caption("Spunta **🔒 Tieni** sugli esiti graditi prima di premere **🔄 Rigenera solo i mancanti**:")
+                for go_item in st.session_state["gen_go_multi"]:
+                    c1, c2 = st.columns([0.22, 0.78])
+                    with c1:
+                        st.checkbox("🔒 Tieni", key=f"lock_go_{go_item['Match']}")
+                    with c2:
+                        st.markdown(f"⚽ **{go_item['Esito']}** — *{go_item['Match']}* (**{go_item['Prob']}%**)")
 
-                if st.session_state["multi_4m"]:
-                    st.caption("Spunta **🔒 Tieni** accanto ai marcatori graditi e premi **🔄 Rigenera solo i mancanti**:")
-                    for idx4, m4 in enumerate(st.session_state["multi_4m"]):
-                        c_chk4, c_txt4 = st.columns([0.22, 0.78])
-                        with c_chk4:
-                            st.checkbox("🔒 Tieni", key=f"chk_4m_{idx4}")
-                        with c_txt4:
-                            st.markdown(f"⚽ **{m4['Titolare']}** ({m4['Squadra']}) — Gol: **{m4['Gol_%']}%** • *{m4['Match_Label']}*")
+        # 5° GENERATORE: CIMITERO (4 Partite da X nella Giornata)
+        with st.expander(f"5° ⚰️ CIMITERO (4 Pareggi 'X' — Giorno {giorno_multi})", expanded=True):
+            pool_x = []
+            for pg_item in partite_g:
+                cx, tx = pg_item["casa"], pg_item["trasf"]
+                rc_x, rt_x = stats_globali.get(mappa_nomi.get(cx, cx), fb), stats_globali.get(mappa_nomi.get(tx, tx), fb)
+                res_x = calcola_pronostico(rc_x, rt_x, mc, mt)
+                pool_x.append({
+                    "Match": f"[{pg_item['lega']}] {cx} vs {tx} ({pg_item['ora']})",
+                    "Prob_X": round(res_x["px"], 1),
+                    "Ris_Top": res_x["ris"][0][0],
+                })
 
-                tab_m, tab_e = st.tabs(["⚽ Sezione 1: Multipla Marcatori", "🎯 Sezione 2: Tiri Porta/Totali, 2+ Falli & Cartellini"])
+            if "gen_cim_multi" not in st.session_state:
+                st.session_state["gen_cim_multi"] = []
 
-                with tab_m:
-                    scelte_m = st.multiselect(
-                        f"Seleziona i Marcatori dalle partite delle {lbl_fascia} ({giorno_target}):",
-                        options=pool_marcatori,
-                    )
-                    if scelte_m:
-                        st.success(f"✅ **Schedina Marcatori ({len(scelte_m)} selezioni):**")
-                        for s in scelte_m:
-                            st.write(f"• {s}")
+            cc1, cc2 = st.columns(2)
+            btn_gcim = cc1.button("⚰️ Genera 4 PAREGGI (X)", type="primary", use_container_width=True)
+            btn_rcim = cc2.button("🔄 Rigenera solo i mancanti", key="rig_cim_multi", use_container_width=True)
 
-                with tab_e:
-                    filtro_cat = st.radio(
-                        "Filtra mercato:",
-                        ["Tutti", "🥅 1+ Tiro Porta", "👟 2+ Tiri Totali", "🛑 2+ Falli", "🟨 Cartellino"],
-                        horizontal=True,
-                    )
-                    opzioni_filtrate = pool_eventi if filtro_cat == "Tutti" else [e for e in pool_eventi if e.startswith(filtro_cat.split()[0])]
-                    scelte_e = st.multiselect(
-                        f"Seleziona Eventi dalle partite delle {lbl_fascia} ({giorno_target}):",
-                        options=opzioni_filtrate,
-                    )
-                    if scelte_e:
-                        st.success(f"✅ **Schedina Multi-Evento ({len(scelte_e)} selezioni):**")
-                        for s in scelte_e:
-                            st.write(f"• {s}")
+            if btn_gcim or btn_rcim:
+                tenuti_x = [x for x in st.session_state["gen_cim_multi"] if st.session_state.get(f"lock_cim_{x['Match']}", False)] if btn_rcim else []
+                gare_x = {x["Match"] for x in tenuti_x}
+                cands_x = sorted(pool_x, key=lambda r: r["Prob_X"], reverse=True)
+                if btn_rcim:
+                    rim_x = [c for c in cands_x if c["Match"] not in gare_x]
+                    random.shuffle(rim_x)
+                    cands_x = rim_x
+                for c in cands_x:
+                    if len(tenuti_x) >= 4:
+                        break
+                    if c["Match"] not in gare_x:
+                        tenuti_x.append(c)
+                        gare_x.add(c["Match"])
+                st.session_state["gen_cim_multi"] = tenuti_x
+
+            if st.session_state["gen_cim_multi"]:
+                st.caption("Spunta **🔒 Tieni** sui pareggi graditi prima di premere **🔄 Rigenera solo i mancanti**:")
+                for x_item in st.session_state["gen_cim_multi"]:
+                    c1, c2 = st.columns([0.22, 0.78])
+                    with c1:
+                        st.checkbox("🔒 Tieni", key=f"lock_cim_{x_item['Match']}")
+                    with c2:
+                        st.markdown(f"🤝 **Segno X** — *{x_item['Match']}* (**Prob. X: {x_item['Prob_X']}%** • Esatto top: {x_item['Ris_Top']})")
